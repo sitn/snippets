@@ -117,7 +117,8 @@ try {
     Invoke-Pg $New 'psql' @('-X', '-q', '-d', 'postgres', '-f', $globalsClean) | Out-Null
 
     # Bases
-    $dbs = @(Invoke-Sql $Old "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND datname <> 'postgres' ORDER BY 1")
+    $dbs = @(Invoke-Sql $Old "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND datname <> 'postgres' ORDER BY 1" |
+        Where-Object { $_ -and $_ -cne 'postgres' })   # garde-fou : jamais de nom vide (=> base par défaut postgres) ni postgres
     Write-Log ('Bases : ' + ($dbs -join ', '))
 
     if ($Mode -eq 'prod') {
@@ -130,27 +131,38 @@ try {
         $file = Join-Path $DumpDir "$db.dump"
         $etape = 'préparation'
         try {
-            $connLimit = $null
-            if ($Mode -eq 'prod') {
-                $connLimit = Invoke-Sql $Old "SELECT datconnlimit FROM pg_database WHERE datname = $(Lit $db)" | Select-Object -First 1
-                Invoke-Sql $Old "ALTER DATABASE $(Ident $db) CONNECTION LIMIT 0" | Out-Null
-                Invoke-Sql $Old "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $(Lit $db) AND pid <> pg_backend_pid()" | Out-Null
-            }
+            $locked = $false
             try {
+                if ($Mode -eq 'prod') {
+                    $locked = $true
+                    Invoke-Sql $Old "ALTER DATABASE $(Ident $db) CONNECTION LIMIT 0" | Out-Null
+                    Invoke-Sql $Old "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $(Lit $db) AND pid <> pg_backend_pid()" | Out-Null
+                }
                 $etape = 'dump'
                 Write-Log "[$db] dump depuis 5432"
-                $dumpArgs = @('-Fc', '-d', $db, '-f', $file)
+                # Chaîne de connexion explicite : un nom contenant '=' ne peut pas être interprété comme conninfo
+                $dumpArgs = @('-Fc', '-d', ("dbname='" + $db.Replace('\', '\\').Replace("'", "\'") + "'"), '-f', $file)
                 if ($Mode -eq 'schema-only') { $dumpArgs += '--schema-only' }
                 Invoke-Pg $Old 'pg_dump' $dumpArgs | Out-Null
             } finally {
-                if ($null -ne $connLimit) {
-                    Invoke-Sql $Old "ALTER DATABASE $(Ident $db) CONNECTION LIMIT $connLimit" | Out-Null
+                # Toujours remettre la limite à -1 sur 5432, succès ou échec
+                if ($locked) {
+                    try { Invoke-Sql $Old "ALTER DATABASE $(Ident $db) CONNECTION LIMIT -1" | Out-Null }
+                    catch { Write-Log "[$db] ATTENTION : impossible de remettre CONNECTION LIMIT -1 sur 5432 : $($_.Exception.Message)" }
                 }
             }
             $etape = 'restauration'
             Write-Log "[$db] restauration sur 5433"
-            Invoke-Pg $New 'dropdb' @('--if-exists', '--force', $db) | Out-Null
-            Invoke-Pg $New 'pg_restore' @('-C', '-d', 'postgres', '-j', $Jobs, $file) | Out-Null
+            try {
+                Invoke-Pg $New 'dropdb' @('--if-exists', '--force', $db) | Out-Null
+                Invoke-Pg $New 'pg_restore' @('-C', '-d', 'postgres', '-j', $Jobs, $file) | Out-Null
+            } finally {
+                # Le dump a été pris avec CONNECTION LIMIT 0 : on force -1 sur la base restaurée (même partiellement)
+                try {
+                    $exists = Invoke-Sql $New "SELECT 1 FROM pg_database WHERE datname = $(Lit $db)" | Select-Object -First 1
+                    if ($exists) { Invoke-Sql $New "ALTER DATABASE $(Ident $db) CONNECTION LIMIT -1" | Out-Null }
+                } catch { Write-Log "[$db] ATTENTION : impossible de remettre CONNECTION LIMIT -1 sur 5433 : $($_.Exception.Message)" }
+            }
             Write-Log "[$db] OK"
         } catch {
             Write-Log "[$db] ERREUR ($etape) : $($_.Exception.Message)"
